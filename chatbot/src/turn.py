@@ -116,12 +116,76 @@ def say(trace: dict, key: str, detail: str = ""):
         trace["on_progress"](label)
 
 
+# ---------------- v24: 상담사가 말하지 않은 계약 이름 걷어내기 (코드 안전장치) ----------------
+# 첫 단계가 "보철치료보장특약의 대출 한도는?"처럼 상담사가 말하지 않은 계약 하나로 질문을 좁히면
+# 검색이 그 계약 조각을 앞으로 당기고(contract 인자), 답변도 그 계약 기준으로만 답한다. 프롬프트 규칙(v19)은 효과가 없어서 코드로 막는다.
+_CNAME = r"(?:[가-힣A-Za-z0-9]{2,}특약[A-Za-z0-9]*|주계약|보통약관)(?:\s?\([^)]*\))?"
+_CNAME_RE = re.compile(_CNAME)
+_PARTICLE = r"(?:에서는|에서도|에서|에는|에도|의|은|는|상)?"  # 범위를 좁히는 말만. "주계약을 부활"처럼 목적어·주어면 지우지 않음
+_KEEP_AFTER = r"(?![을를이가과와로도만(])(?!에(?![서는도]))(?!\s?(?:가입|및|등|또는|이나|[·,、/)]))"  # "주계약 가입", "주계약 및 ○○특약", 괄호 안 나열은 배경 정보라 둠
+_SCOPE_RE = re.compile(rf"(?<![·,、/(])(?<![·,、/] )(?:가입한\s)?({_CNAME}){_KEEP_AFTER}{_PARTICLE}\s*(?![·,、/])")
+
+
+def _ckey(name: str) -> str:
+    """계약 이름 → 비교용 열쇠: 주계약·보통약관은 '주계약', 특약은 앞 4글자"""
+    n = re.sub(r"\s?\(.*", "", name)
+    return "주계약" if n in ("주계약", "보통약관") else "특약:" + n.replace("특약", "")[:4]
+
+
+def said_keys(said: str) -> set[str]:
+    """상담사가 한 말(이번 질문 + 앞 질문들)에서 직접 가리킨 계약. '특약'이라고만 해도 특약은 모두 허용"""
+    keys = {_ckey(m) for m in _CNAME_RE.findall(said)}
+    if re.search(r"주계약|보통약관|기본\s?계약", said):
+        keys.add("주계약")
+    if "특약" in said:
+        keys.add("특약:*")
+    return keys
+
+
+def unsaid_names(text: str, said: str) -> list[str]:
+    """text에 나온 계약 이름 중 상담사가 말하지 않은 것"""
+    ok = said_keys(said)
+    out = []
+    for m in _CNAME_RE.findall(text or ""):
+        k = _ckey(m)
+        if k in ok or (k.startswith("특약:") and "특약:*" in ok):
+            continue
+        out.append(m)
+    return list(dict.fromkeys(out))
+
+
+def scrub_text(text: str, said: str) -> str:
+    """상담사가 말하지 않은 계약 '하나'로 범위를 좁힌 표현만 지운다. 계약이 둘 이상 나오면(비교·둘 다) 건드리지 않음.
+    '주계약·보철치료보장특약' 같은 나열(가입 내역 설명)도 건드리지 않음."""
+    names = unsaid_names(text, said)
+    if not names or len({_ckey(m) for m in _CNAME_RE.findall(text)}) >= 2:
+        return text
+    bad = {_ckey(m) for m in names}
+    new = _SCOPE_RE.sub(lambda m: "" if _ckey(m.group(1)) in bad else m.group(0), text)
+    return re.sub(r"\s{2,}", " ", new).strip() or text
+
+
+def scrub_search_args(args: dict, said: str) -> tuple[dict, dict]:
+    """search_policy 인자에서 말하지 않은 계약 이름을 걷어낸다. (새 인자, 기록)"""
+    a = dict(args)
+    log = {"names": unsaid_names(" ".join([a.get("standalone_question", ""), a.get("query", ""), a.get("contract", "")]), said)}
+    c = a.get("contract", "")
+    if c and c != "모름" and unsaid_names(c, said):
+        a["contract"] = "모름"
+    for f in ("standalone_question", "query"):
+        if a.get(f):
+            a[f] = scrub_text(a[f], said)
+    log["changed"] = {f: [args.get(f, ""), a.get(f, "")] for f in ("standalone_question", "query", "contract") if args.get(f, "") != a.get(f, "")}
+    return a, log
+
+
 def plan_and_search(question: str, state: dict, history: list[dict], trace: dict) -> dict:
     messages = [{"role": "user", "content": fill(prompt("plan_user"), state=state_text(state),
                                                  recent_turns=recent_text(history), question=question)}]
     if state.get("customer_id") and not state.get("customer"):
         messages[0]["content"] += f"\n(참고: 상담 중인 고객번호 {state['customer_id']})"
     plan = {"standalone_question": question, "intent": "", "contract": "", "searches": [], "hits": [], "hit_lists": []}
+    said = " ".join([h["question"] for h in history] + [question])  # 상담사가 지금까지 한 말
     for _round in range(3):
         r, u = llm.call_tools("2-4 재작성·의도·도구선택", prompt("plan_system"), messages, search_tool.TOOLS)
         trace["usage"].append(u)
@@ -130,23 +194,26 @@ def plan_and_search(question: str, state: dict, history: list[dict], trace: dict
             break
         results, need_more = [], False
         for b in calls:
-            if b.name == "search_policy":
-                say(trace, "search", f'검색어 "{b.input.get("query", "")}"')
+            args = b.input
+            if b.name == "search_policy":  # v24: 상담사가 말하지 않은 계약 이름 걷어내기
+                args, log = scrub_search_args(b.input, said)
+                trace.setdefault("scrub", []).append(log)
+                say(trace, "search", f'검색어 "{args.get("query", "")}"')
             elif b.name == "get_contract":
                 say(trace, "contract", "고객 가입 계약 조회")
             elif b.name == "get_clause":
                 say(trace, "clause", "조항 전문 조회")
             t0 = time.time()
-            out = search_tool.run_tool(b.name, b.input)
+            out = search_tool.run_tool(b.name, args)
             sec = round(time.time() - t0, 2)
-            trace["tools"].append({"name": b.name, "args": b.input, "sec": sec,
+            trace["tools"].append({"name": b.name, "args": args, "sec": sec,
                                    "n": len(out) if isinstance(out, list) else None})
             if b.name in ("search_policy", "no_search"):
-                plan["standalone_question"] = b.input.get("standalone_question") or question
-                plan["intent"] = b.input.get("intent", plan["intent"])
+                plan["standalone_question"] = args.get("standalone_question") or question
+                plan["intent"] = args.get("intent", plan["intent"])
             if b.name == "search_policy":
-                plan["contract"] = b.input.get("contract", "")
-                plan["searches"].append(b.input.get("query", ""))
+                plan["contract"] = args.get("contract", "")
+                plan["searches"].append(args.get("query", ""))
             if isinstance(out, list):
                 plan["hit_lists"].append(out)
             if b.name == "get_contract":
@@ -469,7 +536,7 @@ def run_turn(question: str, state: dict, history: list[dict], on_progress=None, 
     state.update({"topic": su["topic"], "customer_facts": su["customer_facts"][:8],
                   "open_questions": su["open_questions"][:4], "summary": su["summary"]})
     return {"question": question, "standalone_question": plan["standalone_question"], "intent": plan["intent"],
-            "contract": plan["contract"], "searches": plan["searches"], "tools": trace["tools"],
+            "contract": plan["contract"], "searches": plan["searches"], "tools": trace["tools"], "scrub": trace.get("scrub", []),
             "judged": judged, "evidence": good, "benefit_rows": [t["benefit_id"] for t in trows], "supplemented": supplemented, "out": out, "citations": cites, "warnings": warnings, "n_answer_warnings": n_answer_warnings, "script": script,
             "usage": trace["usage"], "progress": trace["progress"] + [{"sec": round(time.time() - t0, 2), "key": "done", "msg": "답변이 준비됐어요", "detail": ""}],
             "total_sec": round(time.time() - t0, 2)}
