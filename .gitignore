@@ -50,3 +50,5 @@ chatbot/.cache/
 chatbot/eval/results_*.json
 # 금액 조항 색인 초안 (Haiku 추출 메모에 약관 원문 조각이 들어 있음, 검증본 benefit_index.json만 올림)
 chatbot/data/benefit_index_draft.json
+# 분석 도구가 만든 실행 기록 HTML (턴별 답변·인용에 약관 문장이 들어 있음)
+chatbot/eval/tools/out/

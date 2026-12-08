@@ -57,7 +57,7 @@ def main():
             m = score(t, r)
             rows.append({"scenario": s["id"], "turn": k, "q": t["q"], **m, "sec": r["total_sec"],
                          "status": r["out"]["answer_status"], "standalone": r["standalone_question"],
-                         "intent": r["intent"], "tools": [x["name"] for x in r["tools"]], "search_args": [x["args"] for x in r["tools"] if x["name"] == "search_policy"], "scrub": r.get("scrub"),
+                         "intent": r["intent"], "tools": [x["name"] for x in r["tools"]], "search_args": [x["args"] for x in r["tools"] if x["name"] == "search_policy"], "scrub": r.get("scrub"), "carried": r.get("carried"),
                          "judged": [(h["page"], h["score"]) for h in r["judged"]],
                          "answer": r["out"]["answer"], "follow_up": r["out"]["follow_up_question"],
                          "citations": [{k_: c[k_] for k_ in ("evidence_id", "contract", "article", "page", "quote", "verified")} for c in r["citations"]],
